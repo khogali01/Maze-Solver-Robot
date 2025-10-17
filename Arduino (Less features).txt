@@ -1,0 +1,224 @@
+Tm, [17/10/2025 10:03]
+#define right_IR A0
+#define middle_right_IR A1
+#define middle_IR A2
+#define middle_left_IR A3
+#define left_IR A4
+
+
+#define green_led 10
+#define blue_led 9
+#define yellow_left 11
+#define yellow_right 12
+
+#define right_input1 7
+#define right_input2 8
+#define right_enable 6
+
+#define left_input1 4 
+#define left_input2 5
+#define left_enable 3
+
+#define buzzer 13
+int melody[] = {440, 494, 523, 587, 659, 659, 587, 523, 494, 440};
+
+int error = 0;
+int previous_error = 0;
+
+int right_base_speed = 75;
+int left_base_speed = 85;
+
+float kp = 30.00;
+float ki = 3.00;
+float kd = 10.00;
+
+const float I_MAX = 200.0;
+float P = 0, I = 0, D = 0, PID_value = 0;
+
+unsigned long current_time = 0;
+unsigned long prev_time = 0;
+
+int left_reading;
+int middle_left_reading;
+int middle_reading;
+int middle_right_reading;
+int right_reading;
+
+void setup() {
+
+  pinMode(right_input1, OUTPUT);
+  pinMode(right_input2, OUTPUT);
+  pinMode(right_enable, OUTPUT);
+
+  pinMode(left_input1, OUTPUT);
+  pinMode(left_input2, OUTPUT);
+  pinMode(left_enable, OUTPUT);
+
+  pinMode(right_IR, INPUT);
+  pinMode(middle_right_IR, INPUT);
+  pinMode(middle_IR, INPUT);
+  pinMode(middle_left_IR, INPUT);
+  pinMode(left_IR, INPUT); 
+
+  pinMode(buzzer,OUTPUT);
+
+  pinMode(blue_led,OUTPUT);
+  pinMode(green_led,OUTPUT);
+  pinMode(yellow_left,OUTPUT);
+  pinMode(yellow_right,OUTPUT);
+
+  digitalWrite(blue_led,HIGH);
+
+  for (int i = 0;i < 10;i++) {
+    int time = 500;
+    tone (buzzer,melody[i],time);
+    delay(time);
+    noTone(buzzer); 
+  }
+
+  prev_time = millis();
+  set_speed(0, 0);
+}
+
+void loop() {
+  current_time = millis();
+
+  digitalWrite(blue_led,LOW);
+
+  float dt = (current_time - prev_time) * 0.001;
+  if (dt <= 0) dt = 0.001;
+
+  left_reading         = digitalRead(left_IR);
+  middle_left_reading  = digitalRead(middle_left_IR);
+  middle_reading       = digitalRead(middle_IR);
+  middle_right_reading = digitalRead(middle_right_IR);
+  right_reading        = digitalRead(right_IR);
+
+  String pos = position();
+
+  error = to_error(pos);
+
+  P = kp * error;
+  I += error * dt;
+  I = constrain(I, -I_MAX, I_MAX);
+  D = kd * ((error - previous_error) / dt);
+  PID_value = (P * kp) + (ki * I) + (D * kd);
+
+  int left_speed = left_base_speed - PID_value;
+  int right_speed = right_base_speed + PID_value;
+
+  left_speed = constrain(left_base_speed, 0, 85);
+  right_speed = constrain(right_base_speed, 0, 85);
+
+  if (to_count(pos) == 5) 
+    stopMotors();
+
+  else if (left_reading == 1) {
+    set_speed(right_speed,0);
+    digitalWrite(yellow_left,LOW);
+    digitalWrite(green_led,LOW);
+    digitalWrite(yellow_right,HIGH);
+  }
+
+  else if ((error == -2) && ((middle_reading == 1)  (middle_left_reading == 1)  (middle_right_reading == 1)))
+    set_speed(right_speed + 15,left_speed);
+
+  else if (error == -4) {
+   set_speed(0,left_speed);
+   digitalWrite(yellow_left,LOW);
+   digitalWrite(green_led,LOW);
+   digitalWrite(yellow_right,HIGH);
+  }
+
+  else if ((error == 0)  (abs(error) == 1)  (error == 2)) {
+    set_speed(right_speed,left_speed);
+    digitalWrite(green_led,HIGH);
+    digitalWrite(yellow_left,LOW);
+    digitalWrite(yellow_right,LOW);
+  }
+
+  else if (error == 99) {
+    // digitalWrite(left_input1, HIGH);
+    // digitalWrite(left_input2, LOW);
+    // analogWrite(left_enable, 80);
+
+    // digitalWrite(right_input1, LOW);
+    // digitalWrite(right_input2, HIGH);
+    // analogWrite(right_enable, 80);
+
+    // digitalWrite(blue_led, HIGH);
+    // previous_error = error;
+    // prev_time = current_time;
+
+    // return;
+  }
+
+  previous_error = error;
+  prev_time = current_time;
+
+  delay(15);
+}
+
+void set_speed(int right_speed, int left_speed) {
+  digitalWrite(left_input1, HIGH);
+  digitalWrite(left_input2, LOW);
+  analogWrite(left_enable, left_speed);
+
+  digitalWrite(right_input1, HIGH);
+  digitalWrite(right_input2, LOW);
+  analogWrite(right_enable, right_speed);
+}
+
+int to_error(String zero) {
+  int zero_number = zero.toInt();
+
+  int result = zero_number / 10;
+
+  return result;
+}
+
+int to_count(String zero) {
+  int zero_number = zero.toInt();
+
+  int result = zero_number % 10;
+
+Tm, [17/10/2025 10:03]
+if (result >= 0)
+    return result;
+  else
+    return -result;
+}
+
+String position() {
+
+  int weights[] = { 4, 2, 0, -2, -4 };
+  int sensors[] = { left_reading, middle_left_reading, middle_reading, middle_right_reading, right_reading };
+  int sum = 0;
+  int count = 0;
+  for (int i = 0; i < 5; i++) {
+    sum += sensors[i] * weights[i];
+    count += sensors[i];
+  }
+
+  if (count == 0)
+    return "999";
+
+  int pos = sum / count;
+
+  if (pos > 3) pos = 4;
+  else if (pos < -3) pos = -4;
+
+  String result = String(pos) + String(count);
+
+  return result;
+}
+void stopMotors() {
+  analogWrite(left_enable, 0);
+  analogWrite(right_enable, 0);
+
+  digitalWrite(left_input1, LOW);
+  digitalWrite(left_input2, LOW);
+
+  digitalWrite(right_input2, LOW);
+  digitalWrite(right_input1, LOW);
+}

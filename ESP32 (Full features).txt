@@ -1,0 +1,602 @@
+#include <SoftwareSerial.h>
+
+// تعريف منافذ السنسور
+#define right_IR A0
+#define middle_right_IR A1
+#define middle_IR A2
+#define middle_left_IR A3
+#define left_IR A4
+
+// تعريف منافذ المحرك
+#define right_input1 7
+#define right_input2 8
+#define right_enable 6
+
+#define left_input1 4 
+#define left_input2 5
+#define left_enable 3
+
+#define buzzer 13
+
+// البلوتوث
+SoftwareSerial SerialBT(10, 11); // RX, TX
+
+// متغيرات PID
+int error = 0;
+int previous_error = 0;
+int base_speed = 75;
+
+float kp = 10.00;
+float ki = 0.05;
+float kd = 6.00;
+
+const float I_MAX = 200.0;
+float P = 0, I = 0, D = 0, PID_value = 0;
+
+unsigned long current_time = 0;
+unsigned long prev_time = 0;
+
+// متغيرات متاهة الخط
+#define MAX_PATH_LENGTH 50
+char path[MAX_PATH_LENGTH];
+int path_index = 0;
+char shortest_path[MAX_PATH_LENGTH];
+int shortest_path_length = 0;
+
+// حالة الروبوت
+enum RobotState { 
+  LINE_FOLLOWING, 
+  MAZE_SOLVING, 
+  PATH_FOLLOWING,
+  MANUAL_CONTROL,
+  IDLE,
+  AT_INTERSECTION
+};
+RobotState current_state = LINE_FOLLOWING;
+
+// دالة قراءة السنسورات باستخدام Assembly
+void readSensorsAssembly(int* sensors) {
+  // قراءة المنفذ C (A0-A5) مباشرة باستخدام Assembly
+  uint8_t portC_value;
+  
+  asm volatile (
+    "in %0, %1" "\n\t"
+    : "=r" (portC_value)
+    : "I" (_SFR_IO_ADDR(PINC))
+  );
+  
+  // استخراج قيم السنسورات من البتات (A0-A4)
+  // A0 = PC0, A1 = PC1, A2 = PC2, A3 = PC3, A4 = PC4
+  sensors[0] = (portC_value & (1 << 4)) ? 0 : 1; // left_IR (A4) - معكوس لأن السنسور يعطي 0 عند رؤية الخط
+  sensors[1] = (portC_value & (1 << 3)) ? 0 : 1; // middle_left_IR (A3)
+  sensors[2] = (portC_value & (1 << 2)) ? 0 : 1; // middle_IR (A2)
+  sensors[3] = (portC_value & (1 << 1)) ? 0 : 1; // middle_right_IR (A1)
+  sensors[4] = (portC_value & (1 << 0)) ? 0 : 1; // right_IR (A0)
+}
+
+// دالة قراءة سنسور سريعة باستخدام Assembly مع تحسين الأداء
+void readSensorsFast(int* left, int* middle_left, int* middle, int* middle_right, int* right) {
+  uint8_t portC_value;
+  
+  asm volatile (
+    "in %0, %1" "\n\t"
+    : "=r" (portC_value)
+    : "I" (_SFR_IO_ADDR(PINC))
+  );
+  
+  *left = (portC_value & (1 << 4)) ? 0 : 1;
+  *middle_left = (portC_value & (1 << 3)) ? 0 : 1;
+  *middle = (portC_value & (1 << 2)) ? 0 : 1;
+  *middle_right = (portC_value & (1 << 1)) ? 0 : 1;
+  *right = (portC_value & (1 << 0)) ? 0 : 1;
+}
+
+void setup() {
+  Serial.begin(9600);
+  SerialBT.begin(9600);
+  Serial.println("Robot Car Started - Assembly Optimized!");
+  
+  // تهيئة المنافذ
+  pinMode(right_input1, OUTPUT);
+  pinMode(right_input2, OUTPUT);
+  pinMode(right_enable, OUTPUT);
+  pinMode(left_input1, OUTPUT);
+  pinMode(left_input2, OUTPUT);
+  pinMode(left_enable, OUTPUT);
+  pinMode(buzzer, OUTPUT);
+  
+  // تهيئة منافذ السنسورات كمدخلات
+  pinMode(right_IR, INPUT);
+  pinMode(middle_right_IR, INPUT);
+  pinMode(middle_IR, INPUT);
+  pinMode(middle_left_IR, INPUT);
+  pinMode(left_IR, INPUT);
+  
+  // تفعيل المقاومة البول-أب الداخلية للسنسورات
+  digitalWrite(right_IR, HIGH);
+  digitalWrite(middle_right_IR, HIGH);
+  digitalWrite(middle_IR, HIGH);
+  digitalWrite(middle_left_IR, HIGH);
+  digitalWrite(left_IR, HIGH);
+  
+  // صوت بدء التشغيل
+  for(int i=0; i<3; i++) {
+    tone(buzzer, 1000, 100);
+    delay(150);
+  }
+  
+  prev_time = millis();
+}
+
+String getPosition() {
+  int sensors[5];
+  readSensorsAssembly(sensors); // استخدام Assembly لقراءة السنسورات
+
+  int weights[] = { -4, -2, 0, 2, 4 };
+  int sum = 0;
+  int count = 0;
+  
+  for (int i = 0; i < 5; i++) {
+    sum += sensors[i] * weights[i];
+    count += sensors[i];
+  }
+  
+  if (count == 0) return "999";
+  
+  int pos = sum / count;
+  pos = constrain(pos, -4, 4);
+  
+  return String(pos) + String(count);
+}
+
+// إصدار سريع من getPosition باستخدام Assembly مباشر
+String getPositionFast() {
+  int left, middle_left, middle, middle_right, right;
+  readSensorsFast(&left, &middle_left, &middle, &middle_right, &right);
+
+
+int weights[] = { -4, -2, 0, 2, 4 };
+  int sensors[] = { left, middle_left, middle, middle_right, right };
+  
+  int sum = 0;
+  int count = 0;
+  
+  for (int i = 0; i < 5; i++) {
+    sum += sensors[i] * weights[i];
+    count += sensors[i];
+  }
+  
+  if (count == 0) return "999";
+  
+  int pos = sum / count;
+  pos = constrain(pos, -4, 4);
+  
+  return String(pos) + String(count);
+}
+
+float calculatePID(int error, float dt) {
+  P = kp * error;
+  
+  // Integral term مع Anti-Windup
+  I += error * dt;
+  if (I > I_MAX) I = I_MAX;
+  if (I < -I_MAX) I = -I_MAX;
+  
+  // Derivative term
+  D = kd * ((error - previous_error) / dt);
+  
+  // PID
+  PID_value = P + (ki * I) + D;
+  
+  return PID_value;
+}
+
+// اكتشاف التقاطعات باستخدام Assembly
+bool detectIntersection() {
+  int left, middle_left, middle, middle_right, right;
+  readSensorsFast(&left, &middle_left, &middle, &middle_right, &right);
+  
+  // تقاطع: كل السنسورات على الخط
+  if (left == 1 && middle_left == 1 && middle == 1 && 
+      middle_right == 1 && right == 1) {
+    return true;
+  }
+  
+  // تقاطع T: ثلاثة سنسورات على الأقل على الخط
+  int sensor_count = left + middle_left + middle + middle_right + right;
+  
+  return (sensor_count >= 4);
+}
+
+// إصدار سريع لاكتشاف التقاطعات
+bool detectIntersectionFast() {
+  uint8_t portC_value;
+  
+  asm volatile (
+    "in %0, %1" "\n\t"
+    : "=r" (portC_value)
+    : "I" (_SFR_IO_ADDR(PINC))
+  );
+  
+  // حساب عدد السنسورات على الخط مباشرة من البتات
+  int sensor_count = 0;
+  for (int i = 0; i <= 4; i++) {
+    if (!(portC_value & (1 << i))) { // إذا البت = 0 (لأن السنسور يعطي 0 عند رؤية الخط)
+      sensor_count++;
+    }
+  }
+  
+  return (sensor_count >= 4); // 4 أو 5 سنسورات على الخط = تقاطع
+}
+
+// تسجيل القرار في التقاطع
+void recordDecision(char decision) {
+  if (path_index < MAX_PATH_LENGTH - 1) {
+    path[path_index++] = decision;
+    path[path_index] = '\0';
+    SerialBT.print("Recorded: ");
+    SerialBT.println(decision);
+  }
+}
+
+// تبسيط المسار
+void simplifyPath() {
+  bool changed = true;
+  while (changed && path_index > 1) {
+    changed = false;
+    for (int i = 0; i < path_index - 1; i++) {
+      if ((path[i] == 'L' && path[i+1] == 'R') || (path[i] == 'R' && path[i+1] == 'L')) {
+        for (int j = i; j < path_index - 2; j++) {
+          path[j] = path[j+2];
+        }
+        path_index -= 2;
+        changed = true;
+        break;
+      }
+    }
+  }
+}
+
+// اتخاذ القرار في التقاطع
+char decideAtIntersection() {
+  int left, middle_left, middle, middle_right, right;
+  readSensorsFast(&left, &middle_left, &middle, &middle_right, &right);
+  
+  // خوارزمية اليد اليسرى: يسار، أمام، يمين
+  bool left_available = (left == 1);
+  bool straight_available = (middle == 1);
+  bool right_available = (right == 1);
+  
+  // اليد اليسرى: أولا يسار، ثم أمام، ثم يمين
+  if (left_available) return 'L';
+  if (straight_available) return 'S';
+  if (right_available) return 'R';
+  
+  return 'B'; // العودة
+}
+
+// تنفيذ القرار في التقاطع
+void executeDecision(char decision) {
+  stopMotors();
+  delay(200);
+  
+  switch (decision) {
+    case 'L': // يسار
+      SerialBT.println("Turning Left");
+      set_speed(-60, 60);
+      delay(400);
+      // استمر في الدوران حتى يعود إلى الخط
+      while (digitalRead(middle_IR) == 0) {
+        set_speed(-40, 40);
+        delay(10);
+      }
+      break;
+      
+    case 'R': // يمين
+      SerialBT.println("Turning Right");
+      set_speed(60, -60);
+      delay(400);
+      while (digitalRead(middle_IR) == 0) {
+        set_speed(40, -40);
+        delay(10);
+      }
+      break;
+      
+    case 'S': // مستقيم
+      SerialBT.println("Going Straight");
+      set_speed(60, 60);
+      delay(300);
+      break;
+      
+    case 'B': // عودة
+      SerialBT.println("Turning Around");
+      set_speed(60, -60);
+      delay(600);
+      while (digitalRead(middle_IR) == 0) {
+        set_speed(40, -40);
+        delay(10);
+      }
+      break;
+  }
+  stopMotors();
+  delay(100);
+}
+
+// حل متاهة الخط
+void solveLineMaze() {
+  path_index = 0;
+  current_state = MAZE_SOLVING;
+  SerialBT.println("Starting Maze Solving...");
+  
+  unsigned long maze_start_time = millis();
+  
+  while (current_state == MAZE_SOLVING) {
+    // تجاوز المهلة (30 ثانية)
+    if (millis() - maze_start_time > 30000) {
+      SerialBT.println("Maze timeout!");
+      current_state = LINE_FOLLOWING;
+      break;
+    }
+    
+    String pos = getPositionFast(); // استخدام الإصدار السريع
+    error = to_error(pos);
+    
+    // التحقق من التقاطعات باستخدام الإصدار السريع
+    if (detectIntersectionFast()) {
+      current_state = AT_INTERSECTION;
+      SerialBT.println("Intersection detected!");
+      
+      char decision = decideAtIntersection();
+      recordDecision(decision);
+      executeDecision(decision);
+      
+      delay(500);
+      current_state = MAZE_SOLVING;
+    } 
+    else {
+      // تتبع الخط العادي
+      float dt = (millis() - prev_time) * 0.001;
+      if (dt <= 0) dt = 0.001;
+      
+      PID_value = calculatePID(error, dt);
+      
+      int left_speed = base_speed - PID_value;
+      int right_speed = base_speed + PID_value;
+      
+      left_speed = constrain(left_speed, 0, 85);
+      right_speed = constrain(right_speed, 0, 85);
+      
+      set_speed(right_speed, left_speed);
+      prev_time = millis();
+    }
+    
+    // التحقق من نهاية المتاهة
+    if (to_count(pos) == 0) {
+      SerialBT.println("Maze completed!");
+      simplifyPath();
+      
+      shortest_path_length = path_index;
+      for(int i=0; i<path_index; i++) {
+        shortest_path[i] = path[i];
+      }
+      
+      SerialBT.print("Shortest path: ");
+      for(int i=0; i<shortest_path_length; i++) {
+        SerialBT.print(shortest_path[i]);
+      }
+      SerialBT.println();
+      
+      playCompletionSound();
+      current_state = LINE_FOLLOWING;
+      break;
+    }
+    
+    handleBluetooth(); // التحقق من أوامر البلوتوث
+    delay(10);
+  }
+}
+
+// اتبع المسار المخزن
+void followShortestPath() {
+  if (shortest_path_length == 0) {
+    SerialBT.println("No path stored!");
+    return;
+  }
+  
+  SerialBT.println("Following shortest path...");
+  
+  for (int i = 0; i < shortest_path_length; i++) {
+    SerialBT.print("Step ");
+    SerialBT.print(i);
+    SerialBT.print(": ");
+    SerialBT.println(shortest_path[i]);
+    
+    // انتقل إلى التقاطع التالي
+    while (!detectIntersectionFast()) { // استخدام الإصدار السريع
+      String pos = getPositionFast(); // استخدام الإصدار السريع
+      error = to_error(pos);
+      
+      float dt = (millis() - prev_time) * 0.001;
+      if (dt <= 0) dt = 0.001;
+      
+      PID_value = calculatePID(error, dt);
+      
+      int left_speed = base_speed - PID_value;
+      int right_speed = base_speed + PID_value;
+      
+      set_speed(right_speed, left_speed);
+      prev_time = millis();
+      
+      handleBluetooth();
+      delay(10);
+    }
+    
+    executeDecision(shortest_path[i]);
+    delay(500);
+    
+    // التحقق من إيقاف البلوتوث
+    if (current_state != PATH_FOLLOWING) break;
+  }
+  
+  SerialBT.println("Path completed!");
+  current_state = LINE_FOLLOWING;
+}
+
+// التحكم عبر البلوتوث
+void handleBluetooth() {
+  if (SerialBT.available()) {
+    char command = SerialBT.read();
+    Serial.print("Received: ");
+    Serial.println(command);
+    
+    switch (command) {
+      case 'F': // forward
+        set_speed(base_speed, base_speed);
+        break;
+      case 'B': // backward
+        set_speed(-base_speed, -base_speed);
+        break;
+      case 'L': // left
+        set_speed(base_speed - 40, base_speed + 40);
+        break;
+      case 'R': // right
+        set_speed(base_speed + 40, base_speed - 40);
+        break;
+      case 'S': // stop
+        stopMotors();
+        break;
+      case 'A': // auto mode
+        current_state = LINE_FOLLOWING;
+        SerialBT.println("Auto Mode: Line Following");
+
+
+break;
+      case 'M': // maze solving
+        current_state = MAZE_SOLVING;
+        SerialBT.println("Maze Solving Mode");
+        break;
+      case 'P': // follow path
+        current_state = PATH_FOLLOWING;
+        SerialBT.println("Following Stored Path");
+        break;
+      case 'C': // manual control
+        current_state = MANUAL_CONTROL;
+        SerialBT.println("Manual Control Mode");
+        break;
+      case '1': // increase speed
+        base_speed = min(100, base_speed + 10);
+        SerialBT.print("Speed: ");
+        SerialBT.println(base_speed);
+        break;
+      case '2': // decrease speed
+        base_speed = max(30, base_speed - 10);
+        SerialBT.print("Speed: ");
+        SerialBT.println(base_speed);
+        break;
+      case 'X': // clear memory
+        path_index = 0;
+        shortest_path_length = 0;
+        SerialBT.println("Memory cleared");
+        break;
+      case '?': // show path
+        SerialBT.print("Current path: ");
+        for (int i = 0; i < path_index; i++) {
+          SerialBT.print(path[i]);
+        }
+        SerialBT.println();
+        break;
+    }
+  }
+}
+
+void playCompletionSound() {
+  for (int i = 0; i < 3; i++) {
+    tone(buzzer, 1000, 200);
+    delay(300);
+  }
+}
+
+void loop() {
+  current_time = millis();
+  float dt = (current_time - prev_time) * 0.001;
+  if (dt <= 0) dt = 0.001;
+  
+  // معالجة البلوتوث
+  handleBluetooth();
+  
+  switch (current_state) {
+    case LINE_FOLLOWING:
+      {
+        String pos = getPositionFast(); // استخدام الإصدار السريع
+        error = to_error(pos);
+        
+        PID_value = calculatePID(error, dt);
+        
+        int left_speed = base_speed - PID_value;
+        int right_speed = base_speed + PID_value;
+        
+        left_speed = constrain(left_speed, 0, 85);
+        right_speed = constrain(right_speed, 0, 85);
+        
+        if (detectIntersectionFast()) { // استخدام الإصدار السريع
+          stopMotors();
+          delay(1000);
+          current_state = MAZE_SOLVING;
+          SerialBT.println("Intersection - Starting Maze Solving...");
+        } else {
+          set_speed(right_speed, left_speed);
+        }
+      }
+      break;
+      
+    case MAZE_SOLVING:
+      solveLineMaze();
+      break;
+      
+    case PATH_FOLLOWING:
+      followShortestPath();
+      break;
+      
+    case MANUAL_CONTROL:
+      // التحكم يدوي عبر البلوتوث
+      break;
+      
+    case IDLE:
+      stopMotors();
+      break;
+  }
+  
+  previous_error = error;
+  prev_time = current_time;
+  delay(10);
+}
+
+// الدوال المساعدة
+void set_speed(int right_speed, int left_speed) {
+  digitalWrite(left_input1, left_speed >= 0 ? HIGH : LOW);
+  digitalWrite(left_input2, left_speed >= 0 ? LOW : HIGH);
+  analogWrite(left_enable, abs(left_speed));
+  
+  digitalWrite(right_input1, right_speed >= 0 ? HIGH : LOW);
+  digitalWrite(right_input2, right_speed >= 0 ? LOW : HIGH);
+  analogWrite(right_enable, abs(right_speed));
+}
+
+int to_error(String pos_str) {
+  int pos_number = pos_str.toInt();
+  return pos_number / 10;
+}
+
+int to_count(String pos_str) {
+  int pos_number = pos_str.toInt();
+  return pos_number % 10;
+}
+
+void stopMotors() {
+  analogWrite(left_enable, 0);
+  analogWrite(right_enable, 0);
+  digitalWrite(left_input1, LOW);
+  digitalWrite(left_input2, LOW);
+  digitalWrite(right_input2, LOW);
+  digitalWrite(right_input1, LOW);
+}
